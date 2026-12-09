@@ -3,7 +3,8 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Self, Sequence
 from tinygrad.uop import Ops
-from tinygrad.helpers import prod, argfix, argsort, flatten, dedup, make_tuple, ceildiv, round_up, all_int
+from tinygrad.helpers import (prod, argfix, argsort, flatten, dedup, make_tuple, ceildiv, round_up, all_int,
+                             resolve_pool_pads, flat_to_grouped)
 from tinygrad.uop.ops import resolve, smax, _align_left, _broadcast_shape, broadcast_axes, to_max_shape
 from tinygrad.mixin.dtype import DTypeMixin
 
@@ -646,3 +647,63 @@ class MovementMixin(DTypeMixin):
     if self.shape[dim] == 0: return self.reshape(*self.shape[:dim], 1, *self.shape[dim+1:], 0)
     perm_to_last = tuple(i for i in range(self.ndim) if i != dim) + (dim,)
     return self.permute(perm_to_last)._pool((size,), step).permute(argsort(perm_to_last) + (self.ndim,))
+
+  def col2im(self, image_shape:Sequence[int], block_shape:Sequence[int], stride:int|Sequence[int]=1,
+             dilation:int|Sequence[int]=1, padding:int|Sequence[int]=0) -> Self:
+    """
+    Folds column representation `self` of shape `(N, C * prod(block_shape), L)` back into an image of
+    shape `(N, C, *image_shape)`, where `L` is the number of sliding blocks.
+
+    `self` is the output of `im2col`-style unfolding: the `C * prod(block_shape)` axis is ordered
+    `(channel, block position ...)` in row-major order and the last axis lists the blocks in row-major
+    order over the window grid. Every image cell receives the sum of all block entries that land on it,
+    so overlapping blocks are accumulated instead of overwriting each other.
+
+    `stride`, `dilation` and `padding` follow the `conv2d` conventions: an int applies to every spatial
+    dimension, a sequence of length `len(image_shape)` gives one value per spatial dimension, and a
+    sequence of length `2 * len(image_shape)` gives `(last_dim_left, last_dim_right, ..., first_dim_top,
+    first_dim_bottom)` style explicit padding.
+
+    ```python exec="true" source="above" session="tensor" result="python"
+    cols = Tensor([[1, 2], [2, 3]]).reshape(1, 2, 2)
+    print(cols.col2im((1, 3), (1, 2)).numpy())
+    ```
+    """
+    I, K = tuple(int(x) for x in image_shape), tuple(int(x) for x in block_shape)
+    assert len(I) == len(K), f"image_shape {I} and block_shape {K} must have the same number of spatial dimensions"
+    r = len(I)
+    s_, d_ = make_tuple(stride, r), make_tuple(dilation, r)
+    pad_groups = flat_to_grouped(resolve_pool_pads(padding, r))
+    pb, pe = [g[0] for g in pad_groups], [g[1] for g in pad_groups]
+    # number of block origins along each spatial dimension
+    O = [(I[i] + pb[i] + pe[i] - d_[i] * (K[i] - 1) - 1) // s_[i] + 1 for i in range(r)]
+    assert all(o > 0 for o in O), f"invalid col2im configuration: image {I}, block {K}, stride {s_}, dilation {d_}, padding {padding}"
+
+    n, ck = self.shape[0], self.shape[1]
+    k_sz, l_sz = prod(K), prod(O)
+    assert ck % k_sz == 0, f"column axis {ck} is not divisible by prod(block_shape)={k_sz}"
+    c = ck // k_sz
+    assert self.ndim == 3 and self.shape[2] == l_sz, \
+        f"col2im expects columns of shape (N, C*{k_sz}, {l_sz}) with {l_sz}=prod({O}), got {self.shape}"
+
+    # (N, C, K_0, ..., K_{r-1}, O_0, ..., O_{r-1})
+    x = self.reshape(n, c, *K, *O)
+
+    # mask of shape (*I, *K, *O): mask[i_idx, k_idx, o_idx] is 1 iff the source entry lands on that pixel
+    masks = []
+    for i in range(r):
+      out_axis = tuple(I[j] if j == i else 1 for j in range(r))
+      k_axis = tuple(K[j] if j == i else 1 for j in range(r))
+      o_axis = tuple(O[j] if j == i else 1 for j in range(r))
+      pixel = self.arange(I[i]).reshape(*out_axis, *([1] * (2 * r)))
+      k_pos = self.arange(K[i]).reshape(*([1] * r), *k_axis, *([1] * r))
+      o_pos = self.arange(O[i]).reshape(*([1] * r), *([1] * r), *o_axis)
+      coord = o_pos * s_[i] + k_pos * d_[i] - pb[i]
+      masks.append((pixel == coord).cast(self.dtype))
+    mask = masks[0]
+    for m in masks[1:]: mask = mask * m
+
+    # sum every (block position, block origin) contribution that maps to each output pixel
+    x = x.reshape(n, c, *([1] * r), *K, *O)
+    out = (x * mask.reshape(1, 1, *mask.shape)).sum(tuple(range(2 + r, 2 + 3 * r)))
+    return out

@@ -267,6 +267,7 @@ required_input_python_consts: dict[str, tuple[int, ...]] = {
   "CumSum": (1,), "TopK": (1,), "Pad": (1,2,3), "MaxUnpool": (2,), "Dropout": (1,2), "CenterCropPad": (1,), "OneHot": (1,), "Compress": (1,),
   "ImageDecoder": (0,), "AffineGrid": (1,), "Resize": (1,2,3), "Upsample": (1,), "Split": (1,), "Slice": (1,2,3,4),
   "HannWindow": (0,), "HammingWindow": (0,), "BlackmanWindow": (0,),
+  "Col2Im": (1, 2),
   **{"Reduce"+r: (1,) for r in ("Max", "Min", "Sum", "Mean", "SumSquare", "Prod", "L1", "L2", "LogSum", "LogSumExp")},
   **{optim: (1,) for optim in ("Adam", "Adagrad", "Momentum")}
 }
@@ -661,6 +662,17 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
                         zip(strides_, input_shape_, output_padding_, kernel_shape_, dilations_, output_shape)], auto_pad)
     pads = _onnx_pads_to_tiny_pads(pads)
     return X.conv_transpose2d(W, B, group, strides_, dilations_, pads, output_padding_)
+
+  def Col2Im(data:Tensor, image_shape:Sequence[int]|Tensor, block_shape:Sequence[int]|Tensor,
+             dilations:Sequence[int]|int=1, pads:Sequence[int]|int=0, strides:Sequence[int]|int=1):
+    # In the ONNX graph image_shape/block_shape are int64 tensor inputs; the direct ops entry point
+    # (and required_input_python_consts) passes plain integer sequences.
+    def _shape(x:Sequence[int]|Tensor) -> tuple[int, ...]:
+      return tuple(int(v) for v in (x.tolist() if isinstance(x, Tensor) else x))
+    # ONNX pads are (begin_0, ..., begin_{n-1}, end_0, ..., end_{n-1}); tinygrad col2im takes the
+    # conv2d-style flat order produced by _onnx_pads_to_tiny_pads (or a plain int / per-dim sequence).
+    tiny_pads = _onnx_pads_to_tiny_pads(pads) if isinstance(pads, Sequence) and not isinstance(pads, (int, bytes)) else pads
+    return data.col2im(_shape(image_shape), _shape(block_shape), stride=strides, dilation=dilations, padding=tiny_pads)
 
   def MaxUnpool(xT: Tensor, xI: Tensor, outshape: Sequence[sint]|None=None, kernel_shape:Sequence[int]=(), pads:tuple[int, ...]|int=0,
                 strides:tuple[int, ...]|int=1):
